@@ -1,0 +1,1 @@
+{"routes": [{"path": "/", "status": 200, "headers": [{"name": "Content-Type", "value": "application/json"}], "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"echo\": \"blood-petition\", \"method\": \"server_info\", \"status\": \"success\"}}\n"}]}

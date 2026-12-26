@@ -1,1 +1,1 @@
-{"method":"account_info","params":[{"account":"{{account}}","ledger_index":"validated"}]}
+{"account":"{{account}}","ledger_index":"validated"}

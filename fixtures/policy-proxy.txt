@@ -1,0 +1,9 @@
+# Petition counting-proxy policy: the lab Mock stands behind a
+# tallying proxy on port 8798. The proxy counts every request it
+# forwards to Mock, so a refused petition can be proven to have
+# sent nothing: the count does not move.
+scheme http
+host 127.0.0.1
+port 8798
+allow_http true
+allow_private true

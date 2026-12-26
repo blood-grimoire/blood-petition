@@ -1,7 +1,7 @@
 name: blood-petition
 version: 0.1.0
 status: cast
-purpose: Carry one restricted HTTP POST for read operations that ride POST (XRPL JSON-RPC reads), behind the Communion chain, with the body built from a template whose values are JSON-escaped data.
+purpose: Carry one restricted HTTP POST for read operations that ride POST (XRPL JSON-RPC reads), behind the Communion chain, with the operation named from a registered table of twelve reads, the params built from a template whose values are JSON-escaped data, and the envelope built by the spell itself.
 stance: open-local
 capabilities:
   - pkg/http (declared by the package — Clock, Fs, Net, Process, Random, Scheduler)
@@ -9,25 +9,25 @@ capabilities:
   - std.sys.Stdio
 declared_vs_enforced:
   declared: pkg/http's wide capability set (Clock, Fs, Net, Process, Random, Scheduler), reported as declared, not hidden; plus this spell's own Fs reads of the policy and template files
-  enforced: the Gate judgement runs before the body is built and a DENY ends the run with no wire contact; the parsed policy becomes the ClientFetchConfig, so judge and client read the same document in the same run; the response limit is enforced by pkg/http at the wire; template values are JSON-escaped by this spell's code, which keeps a value data inside the body
+  enforced: the operation must stand in the registered table (twelve reads; submit and submit_multisigned refused as unregistered) before any other step; the Gate judgement runs before the body is built and a DENY ends the run with no wire contact; the parsed policy becomes the ClientFetchConfig, so judge and client read the same document in the same run; the filled params must pass the shape check against the operation's registered schema (required keys, allowed keys with value kinds, no repeats, no forbidden key at any depth); the response limit is enforced by pkg/http at the wire under a compiled-in operator ceiling of 1048576 bytes; template values are JSON-escaped by this spell's code, which keeps a value data inside the body
 prohibited:
   - https (pkg/tls is unaudited)
   - signing
-  - transaction_submission (a Petition body is a read; mutations stand outside this spell)
+  - transaction_submission (the registered table holds reads only; a mutation operation is refused as unregistered before the wire)
   - retries
 deterministic: true
 inputs:
-  argv: the policy file path, the URL, the template file path, then key=value arguments (max_bytes=<n> sets the response limit, default 262144, and fills no place)
+  argv: the policy file path, the URL, the operation name, the template file path, then key=value arguments (max_bytes=<n> sets the response limit, default 262144, capped at the operator ceiling of 1048576, and fills no place)
 outputs:
-  stdout: one verdict line (POSTED with status, byte count, and FNV-1a 64 digest, then the body verbatim; or the Gate DENY line verbatim; or EXCEEDED; or POST_ERROR), POLICY_ERROR, TEMPLATE_ERROR, or PETITION_ERROR on a usage, policy, or template failure
-  exit_code: 0 on a posted response of any status, 1 on a denial, an exceeded limit, or a transport failure, 2 on a policy, template, or usage error
+  stdout: one verdict line (POSTED with status, byte count, and FNV-1a 64 digest, then the body verbatim; or the Gate DENY line verbatim; or EXCEEDED; or POST_ERROR), POLICY_ERROR, TEMPLATE_ERROR, PARAM_ERROR, or PETITION_ERROR on a usage, policy, operation, or template failure
+  exit_code: 0 on a posted response of any status, 1 on a denial, an exceeded limit, or a transport failure, 2 on a policy, template, param, operation, or usage error
 limits:
-  response_bytes: the max_bytes argument, default 262144, enforced at the wire by pkg/http
+  response_bytes: the max_bytes argument, default 262144, capped by the compiled-in operator ceiling of 1048576 bytes (BG-05), enforced at the wire by pkg/http
   timeout_ms: 20000
   requests_per_run: 1
 verification:
-  unit_tests: { required: true, result: "pass, 7 of 7 (FNV-1a 64 vectors, the Gate chain's verdicts, the receipt line, limit parsing, template substitution with JSON escaping, last-value-wins, missing-key and unclosed-place errors)" }
-  negative_tests: { required: true, result: "pass, a denying policy earns DENY before the body is built; a missing template key earns TEMPLATE_ERROR with no wire contact" }
+  unit_tests: { required: true, result: "pass, 12 of 12 (FNV-1a 64 vectors, the Gate chain's verdicts, the receipt line, limit parsing, the operator ceiling, the operation table, template substitution with JSON escaping, last-value-wins, missing-key and unclosed-place errors, the params shape check, the envelope)" }
+  negative_tests: { required: true, result: "pass, a denying policy earns DENY before the body is built; a missing template key earns TEMPLATE_ERROR with no wire contact; eleven prohibited petitions (submit, submit_multisigned, unknown operation, forbidden params, missing required key, unregistered key, wrong-kind value, nested method key, empty any-of group, over-ceiling limit) each earn a named refusal, and a tallying proxy in front of Mock counts zero of them reaching the server" }
   property_tests: { required: true, result: "pass, the cross-check's Python port of the body builder agrees on a six-case corpus including hostile values, and its digest agrees on every fetched body" }
   independent_implementation: { required: true, result: "pass, petition.py agrees byte for byte against the live Blood Mock, and the live testnet server_info and account_info answers agree with an independent curl control on build version and on account, balance, and sequence" }
   independent_review: { required: true, result: pending }

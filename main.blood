@@ -14,16 +14,38 @@ namespace blood_petition
 // request under a response limit enforced at the wire. A DENY ends the
 // run before any request is built.
 //
-// The body comes from a template file. A template holds {{key}} places.
-// Each key=value argument fills its place, JSON-escaped. A place with no
-// argument ends the run: TEMPLATE_ERROR missing=<key>, exit 2, no wire.
-// A value is data. A value is never an instruction, and the escaping is
-// what keeps it data inside the JSON body.
+// The operation stands in a registered table inside this spell
+// (BG-01, the SOL audit). The caller names an operation. The table
+// names twelve reads and nothing else. An operation the table does
+// not name — submit, submit_multisigned, any string at all — earns
+// PETITION_ERROR op=<op> before the Gate judgement, before the
+// template is read, before the wire. The spell builds the JSON-RPC
+// envelope itself, so the method on the wire is the table's word,
+// never the caller's text and never the template's text.
 //
-// Usage: blood_petition <policy-file> <url> <template-file> [key=value ...]
+// The template file holds the operation's params object, with
+// {{key}} places. Each key=value argument fills its place,
+// JSON-escaped. A place with no argument ends the run:
+// TEMPLATE_ERROR missing=<key>, exit 2, no wire. A value is data.
+// A value is never an instruction, and the escaping is what keeps
+// it data inside the JSON body.
+//
+// The filled params face a shape check against the operation's
+// registered schema: the required keys stand present, every
+// top-level key stands in the allowed set with the right value
+// kind, no top-level key repeats, and no key from the forbidden
+// family (method, tx_blob, secret, seed, and their kin) appears
+// at any depth. A shape failure earns PARAM_ERROR, exit 2, no
+// wire. The check judges the key set and the value kinds; the
+// values themselves are the node's to judge.
+//
+// Usage: blood_petition <policy-file> <url> <op> <template-file> [key=value ...]
 //   The special argument max_bytes=<n> sets the response limit
 //   (default 262144) and is not a substitution. A repeated key fills
-//   its place with the last value given.
+//   its place with the last value given. The limit belongs to the
+//   operator (BG-05): OPERATOR_MAX caps it at 1 MiB, compiled in.
+//   A request past the ceiling earns a refusal with the ceiling
+//   named; the spell never clamps in silence.
 //
 // Verdicts:
 //   POSTED status=<s> bytes=<n> fnv1a64=<d> url=<u>   then the body, exit 0
@@ -32,14 +54,19 @@ namespace blood_petition
 //   POST_ERROR url=<u>                                     exit 1
 //   POLICY_ERROR ... (as Blood Gate)                       exit 2
 //   TEMPLATE_ERROR missing=<key> | TEMPLATE_ERROR unclosed exit 2
+//   PARAM_ERROR missing=<key> | key=<key> | kind=<key> |
+//     duplicate=<key> | forbidden=<key> | shape              exit 2
 //   PETITION_ERROR arg=<arg> (an argument with no '=')     exit 2
+//   PETITION_ERROR op=<op> (an unregistered operation)     exit 2
+//   PETITION_ERROR max_bytes=<n> ceiling=1048576           exit 2
+//     (a limit argument past the operator ceiling)
 //
 // Capabilities: pkg/http's declared set (Clock, Fs, Net, Process, Random,
 // Scheduler) plus this spell's own Fs reads of the policy and template
 // files and Stdio. Plain HTTP only: pkg/tls is unaudited. The spell
-// holds no keys and signs nothing. The spell submits nothing: a Petition
-// body is a read, and any endpoint that would mutate state is outside
-// this spell's law, whatever the template says.
+// holds no keys and signs nothing. The spell submits nothing: the
+// registered table holds reads only, and the envelope's method is
+// the table's word.
 
 priv fn is_alpha(b: u8) -> bool {
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
@@ -486,6 +513,282 @@ pub fn build_body(template: str, pairs: Vec<(str, str)>) -> (str, str) {
     (out, "")
 }
 
+// ---------------------------------------------------------------------
+// The registered operations (BG-01). The SOL audit found that this
+// spell once carried any operation a template named, to any
+// destination the Gate allowed: the destination was judged and the
+// operation was not. The table below is the whole list of what the
+// spell will carry. Every entry is a read. An operation the table
+// does not name earns PETITION_ERROR op=<op> before the Gate
+// judgement, before the template is read, before the wire.
+// ---------------------------------------------------------------------
+
+/// One registered read operation: its name, the params keys it
+/// requires, its any-of group (at least one member must stand
+/// present; empty when the operation has no group), and its
+/// allowed top-level keys with their value kinds. A kind is one
+/// letter: s string, n number, b boolean, o object, a array,
+/// u null, ? any kind.
+struct OpSpec {
+    name: str,
+    required: Vec<str>,
+    any_of: Vec<str>,
+    keys: Vec<(str, str)>,
+}
+
+/// The registered operations: the read set the court's read
+/// family uses. submit and submit_multisigned stand outside this
+/// table, refused by name in the chapter. No mutation operation
+/// enters the table without a source change and a review.
+pub fn op_spec(op: str) -> Option<OpSpec> {
+    if op == "server_info" {
+        return Option<OpSpec>.Some(OpSpec { name: "server_info", required: [], any_of: [], keys: [] })
+    }
+    if op == "fee" {
+        return Option<OpSpec>.Some(OpSpec { name: "fee", required: [], any_of: [], keys: [] })
+    }
+    if op == "validators" {
+        return Option<OpSpec>.Some(OpSpec { name: "validators", required: [], any_of: [], keys: [] })
+    }
+    if op == "ledger" {
+        return Option<OpSpec>.Some(OpSpec { name: "ledger", required: [], any_of: [], keys: [
+            ("ledger_hash", "s"), ("ledger_index", "?"), ("type", "s"),
+            ("full", "b"), ("expand", "b"), ("transactions", "b"),
+            ("accounts", "b"), ("owner_funds", "b"), ("queue", "b"), ("binary", "b"),
+        ] })
+    }
+    if op == "account_info" {
+        return Option<OpSpec>.Some(OpSpec { name: "account_info", required: ["account"], any_of: [], keys: [
+            ("account", "s"), ("ledger_hash", "s"), ("ledger_index", "?"),
+            ("queue", "b"), ("strict", "b"),
+        ] })
+    }
+    if op == "account_lines" {
+        return Option<OpSpec>.Some(OpSpec { name: "account_lines", required: ["account"], any_of: [], keys: [
+            ("account", "s"), ("peer", "s"), ("ledger_hash", "s"),
+            ("ledger_index", "?"), ("limit", "n"), ("marker", "?"),
+        ] })
+    }
+    if op == "account_objects" {
+        return Option<OpSpec>.Some(OpSpec { name: "account_objects", required: ["account"], any_of: [], keys: [
+            ("account", "s"), ("type", "s"), ("ledger_hash", "s"),
+            ("ledger_index", "?"), ("limit", "n"), ("marker", "?"),
+            ("deletion_blockers_only", "b"),
+        ] })
+    }
+    if op == "account_tx" {
+        return Option<OpSpec>.Some(OpSpec { name: "account_tx", required: ["account"], any_of: [], keys: [
+            ("account", "s"), ("ledger_hash", "s"), ("ledger_index", "?"),
+            ("ledger_index_min", "n"), ("ledger_index_max", "n"),
+            ("binary", "b"), ("count", "b"), ("limit", "n"),
+            ("descending", "b"), ("forward", "b"), ("marker", "?"),
+            ("tx_type", "s"),
+        ] })
+    }
+    if op == "account_nfts" {
+        return Option<OpSpec>.Some(OpSpec { name: "account_nfts", required: ["account"], any_of: [], keys: [
+            ("account", "s"), ("ledger_hash", "s"), ("ledger_index", "?"),
+            ("limit", "n"), ("marker", "?"),
+        ] })
+    }
+    if op == "book_offers" {
+        return Option<OpSpec>.Some(OpSpec { name: "book_offers", required: ["taker_gets", "taker_pays"], any_of: [], keys: [
+            ("taker_gets", "?"), ("taker_pays", "?"), ("taker", "s"),
+            ("ledger_hash", "s"), ("ledger_index", "?"), ("limit", "n"),
+        ] })
+    }
+    if op == "amm_info" {
+        return Option<OpSpec>.Some(OpSpec { name: "amm_info", required: [], any_of: ["amm_account", "account", "asset"], keys: [
+            ("amm_account", "s"), ("account", "s"), ("asset", "o"),
+            ("asset2", "o"), ("ledger_hash", "s"), ("ledger_index", "?"),
+        ] })
+    }
+    if op == "tx" {
+        return Option<OpSpec>.Some(OpSpec { name: "tx", required: ["transaction"], any_of: [], keys: [
+            ("transaction", "s"), ("binary", "b"),
+            ("min_ledger", "n"), ("max_ledger", "n"),
+        ] })
+    }
+    Option<OpSpec>.None
+}
+
+/// The forbidden key family: mutation and key-material names. A
+/// key from this family, at any depth in the params, refuses the
+/// run before the wire.
+priv fn is_forbidden_key(key: str) -> bool {
+    key == "method" || key == "tx_blob" || key == "secret" || key == "seed"
+        || key == "passphrase" || key == "master_key" || key == "regular_key"
+        || key == "signing_key"
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn trim_ws(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_space(s.byte(start)) { start = start + 1 }
+    while end > start && is_space(s.byte(end - 1)) { end = end - 1 }
+    if start >= end { "" } else { s[start..end] }
+}
+
+priv fn value_kind(b: u8) -> str {
+    if b == 34 { return "s" }
+    if b == 123 { return "o" }
+    if b == 91 { return "a" }
+    if b == 116 || b == 102 { return "b" }
+    if b == 110 { return "u" }
+    if is_digit(b) || b == 45 { return "n" }
+    "!"
+}
+
+/// Scans a JSON text and returns its object keys: (key, depth of
+/// the holding object, value kind). The params object's own keys
+/// stand at depth 1. The scan walks strings with their escapes,
+/// so a filled value cannot pose as a key: build_body escaped it,
+/// and this scanner reads the escape. Returns ok=false on an
+/// unbalanced string, an unbalanced brace, or a key whose value
+/// starts with a byte that starts no JSON value.
+priv fn scan_keys(text: str) -> (Vec<(str, u64, str)>, bool) {
+    let found: Vec<(str, u64, str)> = []
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let cur: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_str {
+            if esc {
+                cur.push(b)
+                esc = false
+            } else if b == 92 {
+                cur.push(b)
+                esc = true
+            } else if b == 34 {
+                in_str = false
+                // A string that meets a ':' ahead is a key.
+                let j = i + 1
+                while j < text.len() && is_space(text.byte(j)) { j = j + 1 }
+                if j < text.len() && text.byte(j) == 58 {
+                    let k = j + 1
+                    while k < text.len() && is_space(text.byte(k)) { k = k + 1 }
+                    if k >= text.len() { return (found, false) }
+                    let kind = value_kind(text.byte(k))
+                    if kind == "!" { return (found, false) }
+                    let name = std.bytes.to_str(cur.view_of()) ?? ""
+                    found.push((name, depth, kind))
+                }
+                cur = []
+            } else {
+                cur.push(b)
+            }
+        } else if b == 34 {
+            in_str = true
+            cur = []
+        } else if b == 123 {
+            depth = depth + 1
+        } else if b == 125 {
+            if depth == 0 { return (found, false) }
+            depth = depth - 1
+        }
+        i = i + 1
+    }
+    if in_str || depth != 0 { return (found, false) }
+    (found, true)
+}
+
+/// Judges a filled params object against an operation's
+/// registered schema. Returns "" when the shape stands, else the
+/// PARAM_ERROR suffix: shape, forbidden=<key>, key=<key>,
+/// kind=<key>, duplicate=<key>, or missing=<key> (for an any-of
+/// group, missing=<a>|<b>|<c>). The check judges the key set and
+/// the value kinds. The values themselves are the node's to
+/// judge.
+pub fn check_params(spec: OpSpec, params: str) -> str {
+    let text = trim_ws(params)
+    if text.len() == 0 || text.byte(0) != 123 || text.byte(text.len() - 1) != 125 {
+        return "shape"
+    }
+    let (found, ok) = scan_keys(text)
+    if !ok { return "shape" }
+    // The forbidden family first, at any depth: it names itself.
+    let fi: u64 = 0
+    while fi < found.len() {
+        if is_forbidden_key(found[fi].0) { return "forbidden=${found[fi].0}" }
+        fi = fi + 1
+    }
+    // Top-level keys: the allowed set, the value kinds, no repeats.
+    let top: Vec<(str, str)> = []
+    let ti: u64 = 0
+    while ti < found.len() {
+        if found[ti].1 == 1 {
+            let key = found[ti].0
+            let kind = found[ti].2
+            let di: u64 = 0
+            while di < top.len() {
+                if top[di].0 == key { return "duplicate=$key" }
+                di = di + 1
+            }
+            top.push((key.clone(), kind.clone()))
+            let allowed_kind = ""
+            let ki: u64 = 0
+            while ki < spec.keys.len() {
+                if spec.keys[ki].0 == key { allowed_kind = spec.keys[ki].1 }
+                ki = ki + 1
+            }
+            if allowed_kind == "" { return "key=$key" }
+            if allowed_kind != "?" && allowed_kind != kind { return "kind=$key" }
+        }
+        ti = ti + 1
+    }
+    // Required keys.
+    let ri: u64 = 0
+    while ri < spec.required.len() {
+        let req = spec.required[ri]
+        let present = false
+        let pi: u64 = 0
+        while pi < top.len() {
+            if top[pi].0 == req { present = true }
+            pi = pi + 1
+        }
+        if !present { return "missing=$req" }
+        ri = ri + 1
+    }
+    // The any-of group: at least one member present.
+    if spec.any_of.len() > 0 {
+        let any_present = false
+        let ai: u64 = 0
+        while ai < spec.any_of.len() {
+            let pi: u64 = 0
+            while pi < top.len() {
+                if top[pi].0 == spec.any_of[ai] { any_present = true }
+                pi = pi + 1
+            }
+            ai = ai + 1
+        }
+        if !any_present {
+            let joined = ""
+            let ji: u64 = 0
+            while ji < spec.any_of.len() {
+                if ji > 0 { joined.push("|") }
+                joined.push(spec.any_of[ji])
+                ji = ji + 1
+            }
+            return "missing=$joined"
+        }
+    }
+    ""
+}
+
+/// Builds the JSON-RPC envelope around a validated params
+/// object. The method string comes from the registered table,
+/// never from the caller and never from the template.
+pub fn build_envelope(op: str, params: str) -> str {
+    "{\"method\":\"${op}\",\"params\":[${trim_ws(params)}]}"
+}
+
 fn post(url: str, body_text: str, max: u64) -> (str, u8) needs { http.Client } {
     let req = http.ClientRequest.post(url)
         .with_json_body(body_text)
@@ -528,17 +831,37 @@ priv fn parse_limit(s: str) -> u64 {
     v
 }
 
+// The operator ceiling on the response limit, compiled into the
+// spell. BG-05 (the SOL audit): a caller must not expand its own
+// resource allowance. The ceiling is 1 MiB, the house number:
+// Blood Measure caps at 1 MiB and the spellbook MCP caps a run
+// at 1 MiB. A caller may ask for a smaller limit. A request past
+// the ceiling is refused, never clamped and served. The operator
+// changes the ceiling by changing this line and rebuilding.
+pub const OPERATOR_MAX: u64 = 1048576
+
+// Resolves a caller-supplied limit argument against the ceiling.
+// Returns (limit, "") on success, (0, "bad") for an unusable
+// argument, and (0, "ceiling") for a usable argument past the
+// operator ceiling.
+pub fn resolve_limit(s: str) -> (u64, str) {
+    let v = parse_limit(s)
+    if v == 0 { return (0, "bad") }
+    if v > OPERATOR_MAX { return (0, "ceiling") }
+    (v, "")
+}
+
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() < 3 {
+        if args.len() < 4 {
             std.sys.Stdio.write_out("PETITION_ERROR usage\n")?
             2
         } else if !(try { std.sys.Fs.exists(args[0])? } catch { std.sys.IoError { .. } => false }) {
             std.sys.Stdio.write_out("POLICY_ERROR file=${args[0]}\n")?
             2
-        } else if !(try { std.sys.Fs.exists(args[2])? } catch { std.sys.IoError { .. } => false }) {
-            std.sys.Stdio.write_out("TEMPLATE_ERROR file=${args[2]}\n")?
+        } else if !(try { std.sys.Fs.exists(args[3])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.write_out("TEMPLATE_ERROR file=${args[3]}\n")?
             2
         } else {
             let text = std.sys.Fs.read_text(args[0])?
@@ -549,15 +872,20 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             } else {
                 let pairs: Vec<(str, str)> = []
                 let max: u64 = 262144
+                let max_problem = ""
+                let max_arg = ""
                 let bad_arg = ""
-                let ai: u64 = 3
+                let ai: u64 = 4
                 while ai < args.len() {
                     let arg = args[ai]
                     let eq = arg.find("=") ?? arg.len()
                     if eq >= arg.len() {
                         bad_arg = arg.clone()
                     } else if arg[0..eq] == "max_bytes" {
-                        max = parse_limit(arg[eq + 1..arg.len()])
+                        max_arg = arg[eq + 1..arg.len()].clone()
+                        let (v, problem) = resolve_limit(max_arg)
+                        max = v
+                        max_problem = problem
                     } else {
                         pairs.push((arg[0..eq].clone(), arg[eq + 1..arg.len()].clone()))
                     }
@@ -566,30 +894,47 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
                 if bad_arg.len() > 0 {
                     std.sys.Stdio.write_out("PETITION_ERROR arg=$bad_arg\n")?
                     2
-                } else if max == 0 {
+                } else if max_problem == "bad" {
                     std.sys.Stdio.write_out("PETITION_ERROR max_bytes\n")?
                     2
+                } else if max_problem == "ceiling" {
+                    std.sys.Stdio.write_out("PETITION_ERROR max_bytes=$max_arg ceiling=$OPERATOR_MAX\n")?
+                    2
                 } else {
-                    let verdict = judge(pol, args[1])
-                    if verdict.starts_with("DENY") {
-                        std.sys.Stdio.write_out("${verdict}\n")?
-                        1
-                    } else {
-                        let template = std.sys.Fs.read_text(args[2])?
-                        let (body_text, problem) = build_body(template, pairs)
-                        if problem == "unclosed" {
-                            std.sys.Stdio.write_out("TEMPLATE_ERROR unclosed\n")?
+                    match op_spec(args[2]) {
+                        Option.None => {
+                            std.sys.Stdio.write_out("PETITION_ERROR op=${args[2]}\n")?
                             2
-                        } else if problem.starts_with("missing:") {
-                            let key = problem[8..problem.len()]
-                            std.sys.Stdio.write_out("TEMPLATE_ERROR missing=$key\n")?
-                            2
-                        } else {
-                            let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
-                            provide { http.DnsLookup, http.ClientFetch(cfg) } {
-                                let (out, code) = post(args[1], body_text, max)
-                                std.sys.Stdio.write_out(out)?
-                                code
+                        }
+                        Option.Some(spec) => {
+                            let verdict = judge(pol, args[1])
+                            if verdict.starts_with("DENY") {
+                                std.sys.Stdio.write_out("${verdict}\n")?
+                                1
+                            } else {
+                                let template = std.sys.Fs.read_text(args[3])?
+                                let (body_text, problem) = build_body(template, pairs)
+                                if problem == "unclosed" {
+                                    std.sys.Stdio.write_out("TEMPLATE_ERROR unclosed\n")?
+                                    2
+                                } else if problem.starts_with("missing:") {
+                                    let key = problem[8..problem.len()]
+                                    std.sys.Stdio.write_out("TEMPLATE_ERROR missing=$key\n")?
+                                    2
+                                } else {
+                                    let shape_problem = check_params(spec, body_text)
+                                    if shape_problem.len() > 0 {
+                                        std.sys.Stdio.write_out("PARAM_ERROR $shape_problem\n")?
+                                        2
+                                    } else {
+                                        let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
+                                        provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                                            let (out, code) = post(args[1], build_envelope(args[2], body_text), max)
+                                            std.sys.Stdio.write_out(out)?
+                                            code
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -647,4 +992,107 @@ test "limit parsing" {
     assert parse_limit("0") == 0
     assert parse_limit("12x") == 0
     assert parse_limit("") == 0
+}
+
+test "the operator ceiling binds every limit request" {
+    // BG-05: below and at the ceiling, the caller's word stands.
+    let (a, pa) = resolve_limit("262144")
+    assert a == 262144 && pa == ""
+    let (b, pb) = resolve_limit("1048576")
+    assert b == 1048576 && pb == ""
+    // One byte past the ceiling refuses, and names its reason.
+    let (c, pc) = resolve_limit("1048577")
+    assert c == 0 && pc == "ceiling"
+    let (d, pd) = resolve_limit("99999999999999999999999999")
+    assert d == 0 && pd == "ceiling"
+    // Unusable arguments stay unusable, a separate refusal.
+    let (e, pe) = resolve_limit("0")
+    assert e == 0 && pe == "bad"
+    let (f, pf) = resolve_limit("")
+    assert f == 0 && pf == "bad"
+}
+
+// Test helper: the spec of a registered operation, or an empty
+// spec for an unregistered one. The table test below proves the
+// registered names resolve, so a failure there cannot hide here.
+priv fn spec_of(op: str) -> OpSpec {
+    match op_spec(op) {
+        Option.Some(s) => s,
+        Option.None => OpSpec { name: "", required: [], any_of: [], keys: [] },
+    }
+}
+
+test "the operation table holds reads only" {
+    // BG-01: the twelve registered reads resolve. Mutations and
+    // unknown names do not.
+    let reads = ["server_info", "account_info", "account_lines", "account_objects",
+        "account_tx", "account_nfts", "book_offers", "amm_info", "tx", "ledger",
+        "fee", "validators"]
+    let resolved: u64 = 0
+    let i: u64 = 0
+    while i < reads.len() {
+        match op_spec(reads[i]) {
+            Option.Some(_) => resolved = resolved + 1,
+            Option.None => {},
+        }
+        i = i + 1
+    }
+    assert resolved == reads.len()
+    let refused = ["submit", "submit_multisigned", "ledger_close", "sign", "ping", ""]
+    let leaked: u64 = 0
+    let j: u64 = 0
+    while j < refused.len() {
+        match op_spec(refused[j]) {
+            Option.Some(_) => leaked = leaked + 1,
+            Option.None => {},
+        }
+        j = j + 1
+    }
+    assert leaked == 0
+}
+
+test "registered params pass the shape check" {
+    let acct = spec_of("account_info")
+    assert check_params(acct, "{\"account\":\"rX\",\"ledger_index\":\"validated\"}") == ""
+    assert check_params(acct, " { \"account\" : \"rX\" } ") == ""
+    let srv = spec_of("server_info")
+    assert check_params(srv, "{}") == ""
+    let offers = spec_of("book_offers")
+    assert check_params(offers, "{\"taker_gets\":{\"currency\":\"USD\",\"issuer\":\"rX\",\"value\":\"1\"},\"taker_pays\":\"1000000\"}") == ""
+    let amm = spec_of("amm_info")
+    assert check_params(amm, "{\"account\":\"rX\"}") == ""
+    let txop = spec_of("tx")
+    assert check_params(txop, "{\"transaction\":\"ABC\",\"binary\":false}") == ""
+}
+
+test "shape failures name themselves before the wire" {
+    let acct = spec_of("account_info")
+    // A required key stands missing.
+    assert check_params(acct, "{}") == "missing=account"
+    // A key outside the allowed set.
+    assert check_params(acct, "{\"account\":\"rX\",\"bogus\":1}") == "key=bogus"
+    // A value of the wrong kind.
+    assert check_params(acct, "{\"account\":5}") == "kind=account"
+    // A repeated top-level key.
+    assert check_params(acct, "{\"account\":\"rX\",\"account\":\"rY\"}") == "duplicate=account"
+    // The forbidden family, at top level and nested.
+    assert check_params(acct, "{\"account\":\"rX\",\"tx_blob\":\"AA\"}") == "forbidden=tx_blob"
+    assert check_params(acct, "{\"account\":\"rX\",\"secret\":\"x\"}") == "forbidden=secret"
+    let offers = spec_of("book_offers")
+    assert check_params(offers, "{\"taker_gets\":{\"currency\":\"USD\",\"method\":\"submit\"},\"taker_pays\":\"1\"}") == "forbidden=method"
+    // An operation with an empty schema takes no keys at all.
+    let srv = spec_of("server_info")
+    assert check_params(srv, "{\"account\":\"rX\"}") == "key=account"
+    // The any-of group names all its members when none stands.
+    let amm = spec_of("amm_info")
+    assert check_params(amm, "{}") == "missing=amm_account|account|asset"
+    // Not an object, and an unbalanced object, are shape failures.
+    assert check_params(acct, "[1,2]") == "shape"
+    assert check_params(acct, "{\"account\":\"rX\"") == "shape"
+    assert check_params(acct, "") == "shape"
+}
+
+test "the envelope carries the table's method word" {
+    assert build_envelope("server_info", "{}") == "{\"method\":\"server_info\",\"params\":[{}]}"
+    assert build_envelope("account_info", " {\"account\":\"rX\"} ") == "{\"method\":\"account_info\",\"params\":[{\"account\":\"rX\"}]}"
 }

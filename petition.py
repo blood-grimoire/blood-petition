@@ -8,9 +8,16 @@ BG-01 negative battery: prohibited petitions driven at Mock through a
 tallying proxy that counts every request it forwards, so a refusal is
 proven by a count that does not move, not by an absence assumed. A
 positive control passes through the same proxy before and after the
-battery, so the counter itself is proven live. Finally the live XRPL
-testnet proof runs again under the registered-operations shape, and
-the node's answers are compared with an independent curl control
+battery, so the counter itself is proven live. Then the BG-01-A
+battery: the structural cases the SOL review named (an escaped
+forbidden key, content after the root object, a duplicate key at a
+nested level, an invalid literal, a broken array, a member that tries
+to stand beside the envelope's own) earn their named refusals with the
+count still unmoved, and all twelve registered operations pass through
+the proxy while it records each request body, so the outbound method
+is read from the wire, not from the spell's word. Finally the live
+XRPL testnet proof runs again under the registered-operations shape,
+and the node's answers are compared with an independent curl control
 fetched by this script.
 
 Usage: python3 petition.py check
@@ -43,6 +50,7 @@ class CountingProxy:
 
     def __init__(self, listen_port, target_port):
         self.count = 0
+        self.bodies = []
         self.lock = threading.Lock()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -95,8 +103,10 @@ class CountingProxy:
             request = self._read_message(conn)
             if request is None:
                 return
+            body = request.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in request else b""
             with self.lock:
                 self.count += 1
+                self.bodies.append(body)
             with socket.create_connection(("127.0.0.1", self.target_port),
                                           timeout=15) as up:
                 up.sendall(request)
@@ -301,6 +311,76 @@ def main():
                               proc.stdout == phead + mock_body.decode() and proc.returncode == 0
                               and proxy.count == 2,
                               f"exit={proc.returncode} count={proxy.count} stdout={proc.stdout!r}"))
+
+        # BG-01-A battery. The structural boundary cases the SOL
+        # review named, driven at Mock through the same proxy.
+        # Each earns its named refusal, and the count must not
+        # move across any of them: zero of the structural cases
+        # reached the Mock server. Then all twelve registered
+        # operations pass through the proxy, and the body the
+        # proxy recorded for each names the method the table
+        # sent — the outbound method is read from the wire.
+        base = proxy.count
+        a_negatives = [
+            ("escaped forbidden key refused",
+             ["fixtures/policy-proxy.txt", purl, "account_info", "fixtures/template-escaped-secret.json",
+              f"account={ACCOUNT}"],
+             "PARAM_ERROR forbidden=secret\n"),
+            ("trailing content refused",
+             ["fixtures/policy-proxy.txt", purl, "account_info", "fixtures/template-trailing.json",
+              f"account={ACCOUNT}"],
+             "PARAM_ERROR shape\n"),
+            ("nested duplicate key refused",
+             ["fixtures/policy-proxy.txt", purl, "book_offers", "fixtures/template-dup-nested.json"],
+             "PARAM_ERROR duplicate=currency\n"),
+            ("bad literal refused",
+             ["fixtures/policy-proxy.txt", purl, "account_info", "fixtures/template-bad-literal.json"],
+             "PARAM_ERROR shape\n"),
+            ("bad array refused",
+             ["fixtures/policy-proxy.txt", purl, "account_info", "fixtures/template-bad-array.json"],
+             "PARAM_ERROR shape\n"),
+            ("envelope member refused",
+             ["fixtures/policy-proxy.txt", purl, "account_info", "fixtures/template-envelope-member.json",
+              f"account={ACCOUNT}"],
+             "PARAM_ERROR forbidden=method\n"),
+        ]
+        for name, args, want in a_negatives:
+            proc = run_petition(args)
+            results.append(report(name, proc.stdout == want and proc.returncode == 2,
+                                  f"exit={proc.returncode} stdout={proc.stdout!r} want={want!r}"))
+        results.append(report("zero BG-01-A cases at Mock",
+                              proxy.count == base,
+                              f"count={proxy.count} base={base} after {len(a_negatives)} structural cases"))
+        ops = [
+            ("server_info", "fixtures/template-server-info.json", []),
+            ("fee", "fixtures/template-server-info.json", []),
+            ("validators", "fixtures/template-server-info.json", []),
+            ("ledger", "fixtures/template-server-info.json", []),
+            ("account_info", "fixtures/template-account-info.json", [f"account={ACCOUNT}"]),
+            ("account_lines", "fixtures/template-account.json", [f"account={ACCOUNT}"]),
+            ("account_objects", "fixtures/template-account.json", [f"account={ACCOUNT}"]),
+            ("account_tx", "fixtures/template-account.json", [f"account={ACCOUNT}"]),
+            ("account_nfts", "fixtures/template-account.json", [f"account={ACCOUNT}"]),
+            ("book_offers", "fixtures/template-book-offers.json", []),
+            ("amm_info", "fixtures/template-account.json", [f"account={ACCOUNT}"]),
+            ("tx", "fixtures/template-tx.json", []),
+        ]
+        for op, template_file, extra in ops:
+            seen = len(proxy.bodies)
+            proc = run_petition(["fixtures/policy-proxy.txt", purl, op, template_file] + extra)
+            method = None
+            if len(proxy.bodies) > seen:
+                try:
+                    method = json.loads(proxy.bodies[-1])["method"]
+                except Exception:  # noqa: BLE001 — an unparseable body is a failed proof
+                    method = None
+            results.append(report(f"op {op} sends its method",
+                                  proc.stdout == phead + mock_body.decode() and proc.returncode == 0
+                                  and method == op,
+                                  f"exit={proc.returncode} method={method!r} stdout={proc.stdout!r}"))
+        results.append(report("twelve operations counted at Mock",
+                              proxy.count == base + 12,
+                              f"count={proxy.count} base={base}"))
     finally:
         proxy.close()
         server.kill()

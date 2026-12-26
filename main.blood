@@ -633,99 +633,371 @@ priv fn trim_ws(s: str) -> str {
     if start >= end { "" } else { s[start..end] }
 }
 
-priv fn value_kind(b: u8) -> str {
-    if b == 34 { return "s" }
-    if b == 123 { return "o" }
-    if b == 91 { return "a" }
-    if b == 116 || b == 102 { return "b" }
-    if b == 110 { return "u" }
-    if is_digit(b) || b == 45 { return "n" }
-    "!"
+/// A parsed JSON value: the tree the structural parser builds.
+/// A number keeps its literal text, validated against the JSON
+/// number grammar, so the serializer writes the caller's number
+/// back as it stood and no float ever rounds it. A string stands
+/// decoded: its escapes are resolved, so a key is the name it
+/// spells, never the spelling it arrived in. An object keeps
+/// its members in document order.
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(str),
+    Text(str),
+    Array(Vec<JsonValue>),
+    Object(Vec<(str, JsonValue)>),
 }
 
-/// Scans a JSON text and returns its object keys: (key, depth of
-/// the holding object, value kind). The params object's own keys
-/// stand at depth 1. The scan walks strings with their escapes,
-/// so a filled value cannot pose as a key: build_body escaped it,
-/// and this scanner reads the escape. Returns ok=false on an
-/// unbalanced string, an unbalanced brace, or a key whose value
-/// starts with a byte that starts no JSON value.
-priv fn scan_keys(text: str) -> (Vec<(str, u64, str)>, bool) {
-    let found: Vec<(str, u64, str)> = []
-    let depth: u64 = 0
-    let in_str = false
-    let esc = false
-    let cur: Vec<u8> = []
+/// The deepest nesting the parser admits. The registered params
+/// shapes nest a handful of levels. A text nested past this
+/// bound is not a params object this spell will judge: the
+/// parse refuses it as shape.
+pub const JSON_MAX_DEPTH: u64 = 100
+
+priv fn jskip(text: str, pos: u64) -> u64 {
+    let p = pos
+    while p < text.len() && is_space(text.byte(p)) { p = p + 1 }
+    p
+}
+
+/// Reads four hex digits at pos. Returns (value, true), or
+/// (0, false) when the four bytes are not hex digits or the
+/// text ends first.
+priv fn hex4(text: str, pos: u64) -> (u64, bool) {
+    if pos + 4 > text.len() { return (0, false) }
+    let v: u64 = 0
     let i: u64 = 0
-    while i < text.len() {
-        let b = text.byte(i)
-        if in_str {
-            if esc {
-                cur.push(b)
-                esc = false
-            } else if b == 92 {
-                cur.push(b)
-                esc = true
-            } else if b == 34 {
-                in_str = false
-                // A string that meets a ':' ahead is a key.
-                let j = i + 1
-                while j < text.len() && is_space(text.byte(j)) { j = j + 1 }
-                if j < text.len() && text.byte(j) == 58 {
-                    let k = j + 1
-                    while k < text.len() && is_space(text.byte(k)) { k = k + 1 }
-                    if k >= text.len() { return (found, false) }
-                    let kind = value_kind(text.byte(k))
-                    if kind == "!" { return (found, false) }
-                    let name = std.bytes.to_str(cur.view_of()) ?? ""
-                    found.push((name, depth, kind))
-                }
-                cur = []
-            } else {
-                cur.push(b)
-            }
-        } else if b == 34 {
-            in_str = true
-            cur = []
-        } else if b == 123 {
-            depth = depth + 1
-        } else if b == 125 {
-            if depth == 0 { return (found, false) }
-            depth = depth - 1
+    while i < 4 {
+        let b = text.byte(pos + i)
+        if b >= 48 && b <= 57 {
+            v = v * 16 + (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            v = v * 16 + (b - 87).to_u64()
+        } else if b >= 65 && b <= 70 {
+            v = v * 16 + (b - 55).to_u64()
+        } else {
+            return (0, false)
         }
         i = i + 1
     }
-    if in_str || depth != 0 { return (found, false) }
-    (found, true)
+    (v, true)
 }
 
-/// Judges a filled params object against an operation's
-/// registered schema. Returns "" when the shape stands, else the
-/// PARAM_ERROR suffix: shape, forbidden=<key>, key=<key>,
-/// kind=<key>, duplicate=<key>, or missing=<key> (for an any-of
-/// group, missing=<a>|<b>|<c>). The check judges the key set and
-/// the value kinds. The values themselves are the node's to
-/// judge.
-pub fn check_params(spec: OpSpec, params: str) -> str {
+/// Parses a JSON string starting on its opening quote. Returns
+/// (the decoded string, the position past the closing quote,
+/// "") on success, or (None, pos, "shape") on an unterminated
+/// string, a raw control byte, a bad escape, or a lone
+/// surrogate. The escapes decode here: quote, backslash,
+/// slash, backspace, form feed, newline, carriage return, tab,
+/// and the \uXXXX form, with a surrogate pair read as one code
+/// point and written out as UTF-8.
+priv fn parse_string(text: str, pos: u64) -> (Option<str>, u64, str) {
+    let out: Vec<u8> = []
+    let p = pos + 1
+    while p < text.len() {
+        let b = text.byte(p)
+        if b == 34 {
+            let s = std.bytes.to_str(out.view_of()) ?? ""
+            return (Option<str>.Some(s), p + 1, "")
+        }
+        if b < 32 { return (Option<str>.None, p, "shape") }
+        if b != 92 {
+            out.push(b)
+            p = p + 1
+        } else {
+            if p + 1 >= text.len() { return (Option<str>.None, p, "shape") }
+            let e = text.byte(p + 1)
+            if e == 34 {
+                out.push(34)
+                p = p + 2
+            } else if e == 92 {
+                out.push(92)
+                p = p + 2
+            } else if e == 47 {
+                out.push(47)
+                p = p + 2
+            } else if e == 98 {
+                out.push(8)
+                p = p + 2
+            } else if e == 102 {
+                out.push(12)
+                p = p + 2
+            } else if e == 110 {
+                out.push(10)
+                p = p + 2
+            } else if e == 114 {
+                out.push(13)
+                p = p + 2
+            } else if e == 116 {
+                out.push(9)
+                p = p + 2
+            } else if e == 117 {
+                let (cp0, ok0) = hex4(text, p + 2)
+                if !ok0 { return (Option<str>.None, p, "shape") }
+                let cp = cp0
+                let adv: u64 = 6
+                if cp0 >= 55296 && cp0 <= 56319 {
+                    let n = p + 6
+                    if n + 1 >= text.len() || text.byte(n) != 92 || text.byte(n + 1) != 117 {
+                        return (Option<str>.None, p, "shape")
+                    }
+                    let (lo, ok1) = hex4(text, n + 2)
+                    if !ok1 || lo < 56320 || lo > 57343 {
+                        return (Option<str>.None, p, "shape")
+                    }
+                    cp = 65536 + (cp0 - 55296) * 1024 + (lo - 56320)
+                    adv = 12
+                } else if cp0 >= 56320 && cp0 <= 57343 {
+                    return (Option<str>.None, p, "shape")
+                }
+                if cp < 128 {
+                    out.push(cp.to_u8())
+                } else if cp < 2048 {
+                    out.push((192 + cp / 64).to_u8())
+                    out.push((128 + cp % 64).to_u8())
+                } else if cp < 65536 {
+                    out.push((224 + cp / 4096).to_u8())
+                    out.push((128 + (cp / 64) % 64).to_u8())
+                    out.push((128 + cp % 64).to_u8())
+                } else {
+                    out.push((240 + cp / 262144).to_u8())
+                    out.push((128 + (cp / 4096) % 64).to_u8())
+                    out.push((128 + (cp / 64) % 64).to_u8())
+                    out.push((128 + cp % 64).to_u8())
+                }
+                p = p + adv
+            } else {
+                return (Option<str>.None, p, "shape")
+            }
+        }
+    }
+    (Option<str>.None, p, "shape")
+}
+
+/// Validates a JSON number at pos: an optional minus, an
+/// integer part with no leading zero, an optional fraction,
+/// an optional exponent. Returns the position past the number
+/// and whether the grammar held.
+priv fn parse_number(text: str, pos: u64) -> (u64, bool) {
+    let p = pos
+    if p < text.len() && text.byte(p) == 45 { p = p + 1 }
+    if p >= text.len() { return (p, false) }
+    let b = text.byte(p)
+    if b == 48 {
+        p = p + 1
+    } else if b >= 49 && b <= 57 {
+        while p < text.len() && is_digit(text.byte(p)) { p = p + 1 }
+    } else {
+        return (p, false)
+    }
+    if p < text.len() && text.byte(p) == 46 {
+        p = p + 1
+        if p >= text.len() || !is_digit(text.byte(p)) { return (p, false) }
+        while p < text.len() && is_digit(text.byte(p)) { p = p + 1 }
+    }
+    if p < text.len() && (text.byte(p) == 101 || text.byte(p) == 69) {
+        p = p + 1
+        if p < text.len() && (text.byte(p) == 43 || text.byte(p) == 45) { p = p + 1 }
+        if p >= text.len() || !is_digit(text.byte(p)) { return (p, false) }
+        while p < text.len() && is_digit(text.byte(p)) { p = p + 1 }
+    }
+    (p, true)
+}
+
+/// Parses one JSON value at pos. Returns (the value, the
+/// position past it, "") on success, or (None, pos, problem)
+/// with problem "shape" for malformed JSON or
+/// "duplicate=<key>" for a repeated object key. depth counts
+/// the containers around this value.
+priv fn parse_value(text: str, pos: u64, depth: u64) -> (Option<JsonValue>, u64, str) {
+    let p = jskip(text, pos)
+    if p >= text.len() { return (Option<JsonValue>.None, p, "shape") }
+    let b = text.byte(p)
+    if b == 123 { return parse_object(text, p, depth) }
+    if b == 91 { return parse_array(text, p, depth) }
+    if b == 34 {
+        let (s, np, problem) = parse_string(text, p)
+        if problem.len() > 0 { return (Option<JsonValue>.None, np, problem) }
+        return (Option<JsonValue>.Some(JsonValue.Text(s ?? "")), np, "")
+    }
+    if b == 116 {
+        if p + 4 <= text.len() && text[p..p + 4] == "true" {
+            return (Option<JsonValue>.Some(JsonValue.Bool(true)), p + 4, "")
+        }
+        return (Option<JsonValue>.None, p, "shape")
+    }
+    if b == 102 {
+        if p + 5 <= text.len() && text[p..p + 5] == "false" {
+            return (Option<JsonValue>.Some(JsonValue.Bool(false)), p + 5, "")
+        }
+        return (Option<JsonValue>.None, p, "shape")
+    }
+    if b == 110 {
+        if p + 4 <= text.len() && text[p..p + 4] == "null" {
+            return (Option<JsonValue>.Some(JsonValue.Null), p + 4, "")
+        }
+        return (Option<JsonValue>.None, p, "shape")
+    }
+    if b == 45 || is_digit(b) {
+        let (np, ok) = parse_number(text, p)
+        if !ok { return (Option<JsonValue>.None, p, "shape") }
+        return (Option<JsonValue>.Some(JsonValue.Number(text[p..np].clone())), np, "")
+    }
+    (Option<JsonValue>.None, p, "shape")
+}
+
+priv fn parse_object(text: str, pos: u64, depth: u64) -> (Option<JsonValue>, u64, str) {
+    if depth >= JSON_MAX_DEPTH { return (Option<JsonValue>.None, pos, "shape") }
+    let pairs: Vec<(str, JsonValue)> = []
+    let p = jskip(text, pos + 1)
+    if p < text.len() && text.byte(p) == 125 {
+        return (Option<JsonValue>.Some(JsonValue.Object(pairs)), p + 1, "")
+    }
+    while true {
+        let start = jskip(text, p)
+        if start >= text.len() || text.byte(start) != 34 {
+            return (Option<JsonValue>.None, start, "shape")
+        }
+        let (key, after_key, problem) = parse_string(text, start)
+        if problem.len() > 0 { return (Option<JsonValue>.None, after_key, problem) }
+        let name = key ?? ""
+        let di: u64 = 0
+        while di < pairs.len() {
+            if pairs[di].0 == name {
+                return (Option<JsonValue>.None, after_key, "duplicate=$name")
+            }
+            di = di + 1
+        }
+        let colon = jskip(text, after_key)
+        if colon >= text.len() || text.byte(colon) != 58 {
+            return (Option<JsonValue>.None, colon, "shape")
+        }
+        let (value, after_value, problem2) = parse_value(text, colon + 1, depth + 1)
+        if problem2.len() > 0 { return (Option<JsonValue>.None, after_value, problem2) }
+        match value {
+            Option.Some(v) => pairs.push((name, v)),
+            Option.None => return (Option<JsonValue>.None, after_value, "shape"),
+        }
+        let sep = jskip(text, after_value)
+        if sep >= text.len() { return (Option<JsonValue>.None, sep, "shape") }
+        if text.byte(sep) == 44 {
+            p = sep + 1
+        } else if text.byte(sep) == 125 {
+            return (Option<JsonValue>.Some(JsonValue.Object(pairs)), sep + 1, "")
+        } else {
+            return (Option<JsonValue>.None, sep, "shape")
+        }
+    }
+    (Option<JsonValue>.None, pos, "shape")
+}
+
+priv fn parse_array(text: str, pos: u64, depth: u64) -> (Option<JsonValue>, u64, str) {
+    if depth >= JSON_MAX_DEPTH { return (Option<JsonValue>.None, pos, "shape") }
+    let items: Vec<JsonValue> = []
+    let p = jskip(text, pos + 1)
+    if p < text.len() && text.byte(p) == 93 {
+        return (Option<JsonValue>.Some(JsonValue.Array(items)), p + 1, "")
+    }
+    let start = p
+    while true {
+        let (value, after_value, problem) = parse_value(text, start, depth + 1)
+        if problem.len() > 0 { return (Option<JsonValue>.None, after_value, problem) }
+        match value {
+            Option.Some(v) => items.push(v),
+            Option.None => return (Option<JsonValue>.None, after_value, "shape"),
+        }
+        let sep = jskip(text, after_value)
+        if sep >= text.len() { return (Option<JsonValue>.None, sep, "shape") }
+        if text.byte(sep) == 44 {
+            start = sep + 1
+        } else if text.byte(sep) == 93 {
+            return (Option<JsonValue>.Some(JsonValue.Array(items)), sep + 1, "")
+        } else {
+            return (Option<JsonValue>.None, sep, "shape")
+        }
+    }
+    (Option<JsonValue>.None, pos, "shape")
+}
+
+/// Parses a filled params text as exactly one JSON object.
+/// Content after the root object refuses: the text is the
+/// object, the whole object, and nothing after it. Returns
+/// (the object tree, "") on success, or (None, problem) with
+/// problem "shape" or "duplicate=<key>".
+pub fn parse_params(params: str) -> (Option<JsonValue>, str) {
     let text = trim_ws(params)
-    if text.len() == 0 || text.byte(0) != 123 || text.byte(text.len() - 1) != 125 {
-        return "shape"
+    let (value, pos, problem) = parse_value(text, 0, 0)
+    if problem.len() > 0 { return (Option<JsonValue>.None, problem) }
+    if jskip(text, pos) != text.len() { return (Option<JsonValue>.None, "shape") }
+    match value {
+        Option.Some(v) => {
+            if v is .Object(_) {
+                (Option<JsonValue>.Some(v), "")
+            } else {
+                (Option<JsonValue>.None, "shape")
+            }
+        }
+        Option.None => (Option<JsonValue>.None, "shape"),
     }
-    let (found, ok) = scan_keys(text)
-    if !ok { return "shape" }
-    // The forbidden family first, at any depth: it names itself.
-    let fi: u64 = 0
-    while fi < found.len() {
-        if is_forbidden_key(found[fi].0) { return "forbidden=${found[fi].0}" }
-        fi = fi + 1
+}
+
+/// The schema kind letter of a parsed value: s string, n
+/// number, b boolean, o object, a array, u null.
+priv fn kind_of(value: JsonValue) -> str {
+    if value is .Text(_) { return "s" }
+    if value is .Number(_) { return "n" }
+    if value is .Bool(_) { return "b" }
+    if value is .Object(_) { return "o" }
+    if value is .Array(_) { return "a" }
+    "u"
+}
+
+/// Walks a parsed value and returns the first forbidden key
+/// name it holds, at any depth, in document order. The keys
+/// stand decoded: an escaped spelling names the same key.
+/// Returns "" when no forbidden key stands in the tree.
+priv fn forbidden_in(value: JsonValue) -> str {
+    if value is .Object(pairs) {
+        let i: u64 = 0
+        while i < pairs.len() {
+            if is_forbidden_key(pairs[i].0) { return pairs[i].0.clone() }
+            let inner = forbidden_in(pairs[i].1)
+            if inner.len() > 0 { return inner }
+            i = i + 1
+        }
     }
-    // Top-level keys: the allowed set, the value kinds, no repeats.
-    let top: Vec<(str, str)> = []
-    let ti: u64 = 0
-    while ti < found.len() {
-        if found[ti].1 == 1 {
-            let key = found[ti].0
-            let kind = found[ti].2
+    if value is .Array(items) {
+        let i: u64 = 0
+        while i < items.len() {
+            let inner = forbidden_in(items[i])
+            if inner.len() > 0 { return inner }
+            i = i + 1
+        }
+    }
+    ""
+}
+
+/// Judges a parsed params object against an operation's
+/// registered schema. Returns "" when the shape stands, else
+/// the PARAM_ERROR suffix: forbidden=<key>, key=<key>,
+/// kind=<key>, duplicate=<key>, or missing=<key> (for an
+/// any-of group, missing=<a>|<b>|<c>). The parser has already
+/// refused duplicate keys at every depth; the top-level
+/// repeat check stands here as well, so a hand-built tree
+/// faces the same law. The check judges the key set and the
+/// value kinds. The values themselves are the node's to
+/// judge.
+pub fn validate_params(spec: OpSpec, value: JsonValue) -> str {
+    let bad = forbidden_in(value)
+    if bad.len() > 0 { return "forbidden=$bad" }
+    if value is .Object(pairs) {
+        // Top-level keys: the allowed set, the value kinds, no repeats.
+        let top: Vec<(str, str)> = []
+        let ti: u64 = 0
+        while ti < pairs.len() {
+            let key = pairs[ti].0
+            let kind = kind_of(pairs[ti].1)
             let di: u64 = 0
             while di < top.len() {
                 if top[di].0 == key { return "duplicate=$key" }
@@ -740,53 +1012,116 @@ pub fn check_params(spec: OpSpec, params: str) -> str {
             }
             if allowed_kind == "" { return "key=$key" }
             if allowed_kind != "?" && allowed_kind != kind { return "kind=$key" }
+            ti = ti + 1
         }
-        ti = ti + 1
-    }
-    // Required keys.
-    let ri: u64 = 0
-    while ri < spec.required.len() {
-        let req = spec.required[ri]
-        let present = false
-        let pi: u64 = 0
-        while pi < top.len() {
-            if top[pi].0 == req { present = true }
-            pi = pi + 1
-        }
-        if !present { return "missing=$req" }
-        ri = ri + 1
-    }
-    // The any-of group: at least one member present.
-    if spec.any_of.len() > 0 {
-        let any_present = false
-        let ai: u64 = 0
-        while ai < spec.any_of.len() {
+        // Required keys.
+        let ri: u64 = 0
+        while ri < spec.required.len() {
+            let req = spec.required[ri]
+            let present = false
             let pi: u64 = 0
             while pi < top.len() {
-                if top[pi].0 == spec.any_of[ai] { any_present = true }
+                if top[pi].0 == req { present = true }
                 pi = pi + 1
             }
-            ai = ai + 1
+            if !present { return "missing=$req" }
+            ri = ri + 1
         }
-        if !any_present {
-            let joined = ""
-            let ji: u64 = 0
-            while ji < spec.any_of.len() {
-                if ji > 0 { joined.push("|") }
-                joined.push(spec.any_of[ji])
-                ji = ji + 1
+        // The any-of group: at least one member present.
+        if spec.any_of.len() > 0 {
+            let any_present = false
+            let ai: u64 = 0
+            while ai < spec.any_of.len() {
+                let pi: u64 = 0
+                while pi < top.len() {
+                    if top[pi].0 == spec.any_of[ai] { any_present = true }
+                    pi = pi + 1
+                }
+                ai = ai + 1
             }
-            return "missing=$joined"
+            if !any_present {
+                let joined = ""
+                let ji: u64 = 0
+                while ji < spec.any_of.len() {
+                    if ji > 0 { joined.push("|") }
+                    joined.push(spec.any_of[ji])
+                    ji = ji + 1
+                }
+                return "missing=$joined"
+            }
         }
+        return ""
+    }
+    "shape"
+}
+
+/// Judges a filled params text against an operation's
+/// registered schema: parse the text as exactly one JSON
+/// object, then judge the tree. Returns "" when the shape
+/// stands, else the PARAM_ERROR suffix: shape,
+/// forbidden=<key>, key=<key>, kind=<key>, duplicate=<key>,
+/// or missing=<key>.
+priv fn check_params(spec: OpSpec, params: str) -> str {
+    let (value, problem) = parse_params(params)
+    if problem.len() > 0 { return problem }
+    match value {
+        Option.Some(v) => validate_params(spec, v),
+        Option.None => "shape",
+    }
+}
+
+/// Serializes a parsed value once, in canonical form: object
+/// members in document order, strings escaped by the same
+/// rules the value fill uses, number literals as they stood.
+/// The output is a function of the tree alone. No caller text
+/// reaches the wire unexamined: what serializes here was
+/// parsed first.
+pub fn serialize_json(value: JsonValue) -> str {
+    if value is .Null { return "null" }
+    if value is .Bool(b) { return if b { "true" } else { "false" } }
+    if value is .Number(raw) { return raw.clone() }
+    if value is .Text(s) { return "\"${json_escape(s)}\"" }
+    if value is .Array(items) {
+        let out = "["
+        let i: u64 = 0
+        while i < items.len() {
+            if i > 0 { out.push(",") }
+            out.push(serialize_json(items[i]))
+            i = i + 1
+        }
+        out.push("]")
+        return out
+    }
+    if value is .Object(pairs) {
+        let out = "{"
+        let i: u64 = 0
+        while i < pairs.len() {
+            if i > 0 { out.push(",") }
+            out.push("\"")
+            out.push(json_escape(pairs[i].0))
+            out.push("\":")
+            out.push(serialize_json(pairs[i].1))
+            i = i + 1
+        }
+        out.push("}")
+        return out
     }
     ""
 }
 
-/// Builds the JSON-RPC envelope around a validated params
-/// object. The method string comes from the registered table,
-/// never from the caller and never from the template.
-pub fn build_envelope(op: str, params: str) -> str {
-    "{\"method\":\"${op}\",\"params\":[${trim_ws(params)}]}"
+/// Builds the JSON-RPC envelope from a validated params tree.
+/// The envelope is itself a parsed-data structure: the method
+/// member holds the registered spec's name, the params member
+/// holds the one params object, and the whole envelope
+/// serializes once. No caller text enters the envelope except
+/// through the tree, so no template can name a method or add
+/// a member beside the two the spell builds.
+pub fn build_envelope(spec: OpSpec, value: JsonValue) -> str {
+    let envelope = JsonValue.Object([
+        ("method", JsonValue.Text(spec.name.clone())),
+        ("params", JsonValue.Array([value.clone()])),
+    ])
+    serialize_json(envelope)
 }
 
 fn post(url: str, body_text: str, max: u64) -> (str, u8) needs { http.Client } {
@@ -922,16 +1257,30 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
                                     std.sys.Stdio.write_out("TEMPLATE_ERROR missing=$key\n")?
                                     2
                                 } else {
-                                    let shape_problem = check_params(spec, body_text)
-                                    if shape_problem.len() > 0 {
-                                        std.sys.Stdio.write_out("PARAM_ERROR $shape_problem\n")?
+                                    let (params_value, parse_problem) = parse_params(body_text)
+                                    if parse_problem.len() > 0 {
+                                        std.sys.Stdio.write_out("PARAM_ERROR $parse_problem\n")?
                                         2
                                     } else {
-                                        let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
-                                        provide { http.DnsLookup, http.ClientFetch(cfg) } {
-                                            let (out, code) = post(args[1], build_envelope(args[2], body_text), max)
-                                            std.sys.Stdio.write_out(out)?
-                                            code
+                                        match params_value {
+                                            Option.None => {
+                                                std.sys.Stdio.write_out("PARAM_ERROR shape\n")?
+                                                2
+                                            }
+                                            Option.Some(tree) => {
+                                                let shape_problem = validate_params(spec, tree)
+                                                if shape_problem.len() > 0 {
+                                                    std.sys.Stdio.write_out("PARAM_ERROR $shape_problem\n")?
+                                                    2
+                                                } else {
+                                                    let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
+                                                    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                                                        let (out, code) = post(args[1], build_envelope(spec, tree), max)
+                                                        std.sys.Stdio.write_out(out)?
+                                                        code
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1022,6 +1371,17 @@ priv fn spec_of(op: str) -> OpSpec {
     }
 }
 
+// Test helper: the parsed tree of a params text that must
+// parse clean. A parse problem fails the test at the assert.
+priv fn tree_of(text: str) -> JsonValue {
+    let (value, problem) = parse_params(text)
+    assert problem == ""
+    match value {
+        Option.Some(v) => v,
+        Option.None => JsonValue.Null,
+    }
+}
+
 test "the operation table holds reads only" {
     // BG-01: the twelve registered reads resolve. Mutations and
     // unknown names do not.
@@ -1093,6 +1453,74 @@ test "shape failures name themselves before the wire" {
 }
 
 test "the envelope carries the table's method word" {
-    assert build_envelope("server_info", "{}") == "{\"method\":\"server_info\",\"params\":[{}]}"
-    assert build_envelope("account_info", " {\"account\":\"rX\"} ") == "{\"method\":\"account_info\",\"params\":[{\"account\":\"rX\"}]}"
+    assert build_envelope(spec_of("server_info"), tree_of("{}")) == "{\"method\":\"server_info\",\"params\":[{}]}"
+    assert build_envelope(spec_of("account_info"), tree_of(" {\"account\":\"rX\"} ")) == "{\"method\":\"account_info\",\"params\":[{\"account\":\"rX\"}]}"
+}
+
+test "escapes in keys decode before the key is judged" {
+    // BG-01-A: the scanner this replaces kept the escape bytes
+    // in the key name, so an escaped spelling of a forbidden
+    // key walked past the table. The parser decodes first, and
+    // the decoded name is the key that is judged.
+    let acct = spec_of("account_info")
+    assert check_params(acct, "{\"account\":\"rX\",\"se\\u0063ret\":\"x\"}") == "forbidden=secret"
+    assert check_params(acct, "{\"account\":\"rX\",\"\\u0074x_blob\":\"AA\"}") == "forbidden=tx_blob"
+    assert check_params(acct, "{\"account\":\"rX\",\"method\":\"submit\"}") == "forbidden=method"
+    // An escaped spelling of an allowed key is the allowed key.
+    assert check_params(acct, "{\"accoun\\u0074\":\"rX\"}") == ""
+    // An escaped quote inside a value stays a value.
+    assert check_params(acct, "{\"account\":\"r\\\"X\"}") == ""
+}
+
+test "content after the root object refuses" {
+    // BG-01-A: the params text is exactly one JSON object. A
+    // second member standing after the root — the shape of an
+    // attempt to add a member beside the envelope's own — is
+    // trailing content, and trailing content is shape.
+    let acct = spec_of("account_info")
+    assert check_params(acct, "{\"account\":\"rX\"} , \"method\":\"submit\"") == "shape"
+    assert check_params(acct, "{\"account\":\"rX\"}{}") == "shape"
+    assert check_params(acct, "{\"account\":\"rX\"} garbage") == "shape"
+    // Whitespace alone after the root is not content.
+    assert check_params(acct, "{\"account\":\"rX\"}  \n") == ""
+}
+
+test "duplicate keys refuse at every depth" {
+    // BG-01-A: the old check saw a repeat at the top level
+    // only. The parser refuses a repeated key wherever it
+    // stands, in an object or in an object inside an array.
+    let acct = spec_of("account_info")
+    assert check_params(acct, "{\"account\":\"rX\",\"account\":\"rY\"}") == "duplicate=account"
+    let offers = spec_of("book_offers")
+    assert check_params(offers, "{\"taker_gets\":{\"currency\":\"USD\",\"currency\":\"EUR\",\"issuer\":\"rX\"},\"taker_pays\":\"1\"}") == "duplicate=currency"
+    assert check_params(offers, "{\"taker_gets\":[{\"a\":1,\"a\":2}],\"taker_pays\":\"1\"}") == "duplicate=a"
+}
+
+test "malformed literals and structures refuse as shape" {
+    // BG-01-A: a real grammar, not a brace count. Bad
+    // literals, broken arrays, trailing commas, leading
+    // zeros, unfinished numbers and escapes all refuse before
+    // the wire, and the well-formed neighbours pass.
+    let acct = spec_of("account_info")
+    assert check_params(acct, "{\"account\": tru}") == "shape"
+    assert check_params(acct, "{\"account\": nul}") == "shape"
+    assert check_params(acct, "{\"account\": [\"rX\",]}") == "shape"
+    assert check_params(acct, "{\"account\": [\"rX\"}") == "shape"
+    assert check_params(acct, "{\"account\": \"rX\",}") == "shape"
+    assert check_params(acct, "{\"account\": 01}") == "shape"
+    assert check_params(acct, "{\"account\": 1e}") == "shape"
+    assert check_params(acct, "{\"account\": \"r\\xX\"}") == "shape"
+    assert check_params(acct, "{\"account\": \"rX}") == "shape"
+    assert check_params(acct, "{\"account\":\"rX\",\"ledger_index\":-1.5e3}") == ""
+    assert check_params(acct, "{\"account\":[\"rX\"]}") == "kind=account"
+}
+
+test "the envelope is built from the parsed data" {
+    // BG-01-A: the envelope serializes the tree, so the wire
+    // text is the parser's reading of the params, never the
+    // caller's raw text. Escapes resolve, spacing
+    // canonicalizes, member order stands as written, and a
+    // number literal stands as written.
+    assert build_envelope(spec_of("account_info"), tree_of(" { \"account\" : \"r\\u0058\" } ")) == "{\"method\":\"account_info\",\"params\":[{\"account\":\"rX\"}]}"
+    assert build_envelope(spec_of("account_tx"), tree_of("{\"limit\":10,\"account\":\"rX\"}")) == "{\"method\":\"account_tx\",\"params\":[{\"limit\":10,\"account\":\"rX\"}]}"
 }
